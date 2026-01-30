@@ -1,0 +1,880 @@
+from flask import Flask, render_template, request, jsonify, g, redirect, url_for, flash, send_file, session
+import sqlite3
+from datetime import datetime, timedelta
+import random
+from collections import defaultdict
+import pandas as pd
+from fpdf import FPDF
+import io
+from werkzeug.security import generate_password_hash, check_password_hash
+from functools import wraps
+
+app = Flask(__name__)
+DB_PATH = 'timetable.db'
+DAYS = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT']
+app.secret_key = 'your_very_secret_key_for_sessions'
+app.permanent_session_lifetime = timedelta(days=30)
+
+# --- DATABASE HELPERS ---
+def get_db():
+    db = getattr(g, '_database', None)
+    if db is None:
+        db = sqlite3.connect(DB_PATH)
+        db.row_factory = sqlite3.Row
+        g._database = db
+    return db
+
+@app.teardown_appcontext
+def close_connection(exception):
+    db = getattr(g, '_database', None)
+    if db is not None:
+        db.close()
+
+def init_db():
+    with app.app_context():
+        db = get_db()
+        cur = db.cursor()
+
+        cur.execute("PRAGMA table_info(courses)")
+        columns = [row['name'] for row in cur.fetchall()]
+        if 'classroom_id' not in columns:
+            cur.execute("ALTER TABLE courses ADD COLUMN classroom_id INTEGER REFERENCES classrooms(classroom_id)")
+
+        cur.executescript('''
+            CREATE TABLE IF NOT EXISTS teachers (
+                teacher_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS teacher_preferences (
+                teacher_id INTEGER PRIMARY KEY,
+                preference TEXT,
+                FOREIGN KEY (teacher_id) REFERENCES teachers(teacher_id)
+            );
+            CREATE TABLE IF NOT EXISTS subjects (
+                subject_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                code TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS classes (
+                class_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                num_batches INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS classrooms (
+                classroom_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                is_lab INTEGER DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS courses (
+                course_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                class_id INTEGER,
+                subject_id INTEGER,
+                teacher_id INTEGER,
+                weekly_lectures INTEGER NOT NULL,
+                is_lab INTEGER NOT NULL DEFAULT 0,
+                classroom_id INTEGER,
+                FOREIGN KEY (class_id) REFERENCES classes(class_id),
+                FOREIGN KEY (subject_id) REFERENCES subjects(subject_id),
+                FOREIGN KEY (teacher_id) REFERENCES teachers(teacher_id),
+                FOREIGN KEY (classroom_id) REFERENCES classrooms(classroom_id)
+            );
+            CREATE TABLE IF NOT EXISTS timetable_slots (
+                slot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                class_id INTEGER,
+                day TEXT,
+                time_start TEXT,
+                time_end TEXT,
+                course_id INTEGER,
+                teacher_id INTEGER,
+                classroom_id INTEGER,
+                batch_number INTEGER,
+                FOREIGN KEY (class_id) REFERENCES classes(class_id),
+                FOREIGN KEY (course_id) REFERENCES courses(course_id),
+                FOREIGN KEY (teacher_id) REFERENCES teachers(teacher_id),
+                FOREIGN KEY (classroom_id) REFERENCES classrooms(classroom_id)
+            );
+            CREATE TABLE IF NOT EXISTS schedule_config (
+                config_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                is_break INTEGER,
+                start_time TEXT,
+                end_time TEXT,
+                break_name TEXT
+            );
+            CREATE TABLE IF NOT EXISTS batch_teacher_assignments (
+                assignment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                class_id INTEGER NOT NULL,
+                subject_id INTEGER NOT NULL,
+                batch_number INTEGER NOT NULL,
+                teacher_id INTEGER NOT NULL,
+                FOREIGN KEY(class_id) REFERENCES classes(class_id),
+                FOREIGN KEY(subject_id) REFERENCES subjects(subject_id),
+                FOREIGN KEY(teacher_id) REFERENCES teachers(teacher_id),
+                UNIQUE(class_id, subject_id, batch_number)
+            );
+            CREATE TABLE IF NOT EXISTS generation_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+            CREATE TABLE IF NOT EXISTS admins (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL
+            );
+        ''')
+        cur.execute("INSERT OR IGNORE INTO generation_settings (key, value) VALUES ('practical_preference', 'none')")
+        
+        cur.execute("SELECT * FROM admins")
+        if cur.fetchone() is None:
+            cur.execute("INSERT INTO admins (username, password_hash) VALUES (?, ?)", 
+                        ('admin', generate_password_hash('admin123')))
+        
+        db.commit()
+
+# --- AUTHENTICATION ---
+def login_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'admin_id' not in session:
+            flash('You need to be logged in to access this page.', 'warning')
+            return redirect(url_for('admin_login'))
+        return f(*args, **kwargs)
+    return decorated_function
+
+# --- TIMETABLE GENERATION & VALIDATION ---
+def get_slot_times():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute('SELECT * FROM schedule_config ORDER BY config_id')
+    return cur.fetchall()
+
+def generate_timetable():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute('DELETE FROM timetable_slots')
+    db.commit()
+
+    courses = cur.execute('''
+        SELECT c.*, s.name as subject_name, cl.name as class_name, cl.num_batches 
+        FROM courses c 
+        JOIN subjects s ON c.subject_id = s.subject_id
+        JOIN classes cl ON c.class_id = cl.class_id
+    ''').fetchall()
+    
+    theory_rooms = [r for r in cur.execute('SELECT * FROM classrooms WHERE is_lab = 0').fetchall()]
+    
+    batch_assignments = defaultdict(dict)
+    for a in cur.execute('SELECT * FROM batch_teacher_assignments').fetchall():
+        batch_assignments[(a['class_id'], a['subject_id'])][a['batch_number']] = a['teacher_id']
+
+    SLOTS = get_slot_times()
+    TEACHABLE_SLOTS = [s for s in SLOTS if s['is_break'] == 0]
+    
+    practical_preference = cur.execute("SELECT value FROM generation_settings WHERE key = 'practical_preference'").fetchone()['value']
+
+
+    grid = {day: {slot['start_time']: {'teachers': set(), 'classrooms': set(), 'batches': defaultdict(set), 'subjects': defaultdict(set)} for slot in TEACHABLE_SLOTS} for day in DAYS}
+
+
+    def is_block_free(day, start_idx, duration, teacher_id, classroom_id, class_id, subject_id, batch_number=None, ignore_gap=False, relax_subject_constraint=False):
+        if start_idx + duration > len(TEACHABLE_SLOTS):
+            return False
+
+        for i in range(duration):
+            slot_time = TEACHABLE_SLOTS[start_idx + i]['start_time']
+            slot = grid[day][slot_time]
+            
+            if teacher_id in slot['teachers'] or classroom_id in slot['classrooms']:
+                return False
+
+            if not relax_subject_constraint and subject_id in slot['subjects'].get(class_id, set()):
+                return False
+
+            class_batches = slot['batches'][class_id]
+            if batch_number: 
+                if batch_number in class_batches or 0 in class_batches: 
+                    return False
+            else: 
+                if len(class_batches) > 0:
+                    return False
+        
+        if not ignore_gap:
+            if start_idx > 0:
+                prev_slot_time = TEACHABLE_SLOTS[start_idx - 1]['start_time']
+                if 0 in grid[day][prev_slot_time]['batches'][class_id]:
+                    return False
+
+            if start_idx + duration < len(TEACHABLE_SLOTS):
+                next_slot_time = TEACHABLE_SLOTS[start_idx + duration]['start_time']
+                if 0 in grid[day][next_slot_time]['batches'][class_id]:
+                    return False
+
+        return True
+
+    def book_block(day, start_idx, duration, teacher_id, classroom_id, class_id, subject_id, batch_number=None):
+        for i in range(duration):
+            slot_time = TEACHABLE_SLOTS[start_idx + i]['start_time']
+            slot = grid[day][slot_time]
+            slot['teachers'].add(teacher_id)
+            slot['classrooms'].add(classroom_id)
+            if class_id not in slot['subjects']:
+                slot['subjects'][class_id] = set()
+            slot['subjects'][class_id].add(subject_id)
+
+            if batch_number:
+                slot['batches'][class_id].add(batch_number)
+            else:
+                slot['batches'][class_id].add(0) 
+
+    sessions_to_schedule = []
+    for course in courses:
+        if course['is_lab']:
+            # --- START: LOGIC TO FIX ---
+            # This logic right here is the problem. It ignores `course['weekly_lectures']`.
+            # It only schedules ONE practical per batch.
+            # I am NOT fixing this yet, as you only asked to fix the *warning*.
+            # But this is what the warning is trying to catch.
+            for batch in range(1, course['num_batches'] + 1):
+                sessions_to_schedule.append({
+                    'type': 'practical',
+                    'course': course,
+                    'batch': batch,
+                    'duration': 2 
+                })
+            # --- END: LOGIC TO FIX ---
+        else:
+            for _ in range(course['weekly_lectures']):
+                sessions_to_schedule.append({'type': 'lecture', 'course': course, 'duration': 1})
+
+    
+    random.shuffle(sessions_to_schedule)
+
+    practicals = [s for s in sessions_to_schedule if s['type'] == 'practical']
+    for session in practicals:
+        course, batch, duration = session['course'], session['batch'], session['duration']
+        teacher_id = batch_assignments.get((course['class_id'], course['subject_id']), {}).get(batch, course['teacher_id'])
+        lab_classroom = cur.execute('SELECT * FROM classrooms WHERE classroom_id = ?', (course['classroom_id'],)).fetchone()
+
+        if not lab_classroom: continue
+        
+        placed = False
+        
+        possible_slots = list(range(len(TEACHABLE_SLOTS) - (duration - 1)))
+        if practical_preference == 'morning':
+            possible_slots = [0] 
+        else:
+            random.shuffle(possible_slots)
+
+        
+        for day in random.sample(DAYS, len(DAYS)):
+            for slot_idx in possible_slots:
+                if is_block_free(day, slot_idx, duration, teacher_id, lab_classroom['classroom_id'], course['class_id'], course['subject_id'], batch):
+                    book_block(day, slot_idx, duration, teacher_id, lab_classroom['classroom_id'], course['class_id'], course['subject_id'], batch)
+                    start_time = TEACHABLE_SLOTS[slot_idx]['start_time']
+                    end_time = TEACHABLE_SLOTS[slot_idx + duration - 1]['end_time']
+                    cur.execute('INSERT INTO timetable_slots (class_id, day, time_start, time_end, course_id, teacher_id, classroom_id, batch_number) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                                (course['class_id'], day, start_time, end_time, course['course_id'], teacher_id, lab_classroom['classroom_id'], batch))
+                    placed = True
+                    break
+            if placed: break
+        if not placed:
+            print(f"Warning: Could not schedule practical for {course['subject_name']} - Batch {batch}")
+
+    lectures = [s for s in sessions_to_schedule if s['type'] == 'lecture']
+    
+    print("--- Starting Phase 1: Strict Theory Scheduling ---")
+    unscheduled_lectures = []
+    for session in lectures:
+        course, duration = session['course'], session['duration']
+        teacher_id = course['teacher_id']
+        placed = False
+        
+        possible_slots = list(range(len(TEACHABLE_SLOTS)))
+        random.shuffle(possible_slots)
+        days_shuffled = random.sample(DAYS, len(DAYS))
+
+        for day in days_shuffled:
+            for slot_idx in possible_slots:
+                if not theory_rooms:
+                    break
+                room = random.choice(theory_rooms)
+                if is_block_free(day, slot_idx, duration, teacher_id, room['classroom_id'], course['class_id'], course['subject_id']):
+                    book_block(day, slot_idx, duration, teacher_id, room['classroom_id'], course['class_id'], course['subject_id'])
+                    start_time = TEACHABLE_SLOTS[slot_idx]['start_time']
+                    end_time = TEACHABLE_SLOTS[slot_idx]['end_time']
+                    cur.execute('INSERT INTO timetable_slots (class_id, day, time_start, time_end, course_id, teacher_id, classroom_id, batch_number) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)',
+                                (course['class_id'], day, start_time, end_time, course['course_id'], teacher_id, room['classroom_id']))
+                    placed = True
+                    break
+            if placed:
+                break
+        
+        if not placed:
+            unscheduled_lectures.append(session)
+    
+    if unscheduled_lectures:
+        print(f"--- {len(unscheduled_lectures)} lectures unscheduled. Starting Phase 2: Relaxed Constraint Scheduling ---")
+        
+        print("--- Pass 2a: Relaxing 'gap between lectures' constraint. ---")
+        remaining_after_pass_2a = []
+        for session in unscheduled_lectures:
+            course, duration = session['course'], session['duration']
+            teacher_id = course['teacher_id']
+            placed = False
+
+            possible_slots = list(range(len(TEACHABLE_SLOTS)))
+            random.shuffle(possible_slots)
+            days_shuffled = random.sample(DAYS, len(DAYS))
+
+            for day in days_shuffled:
+                for slot_idx in possible_slots:
+                    if not theory_rooms:
+                        break
+                    room = random.choice(theory_rooms)
+                    if is_block_free(day, slot_idx, duration, teacher_id, room['classroom_id'], course['class_id'], course['subject_id'], ignore_gap=True):
+                        book_block(day, slot_idx, duration, teacher_id, room['classroom_id'], course['class_id'], course['subject_id'])
+                        start_time = TEACHABLE_SLOTS[slot_idx]['start_time']
+                        end_time = TEACHABLE_SLOTS[slot_idx]['end_time']
+                        cur.execute('INSERT INTO timetable_slots (class_id, day, time_start, time_end, course_id, teacher_id, classroom_id, batch_number) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)',
+                                    (course['class_id'], day, start_time, end_time, course['course_id'], teacher_id, room['classroom_id']))
+                        placed = True
+                        break
+                if placed:
+                    break
+            
+            if not placed:
+                remaining_after_pass_2a.append(session)
+        
+        unscheduled_lectures = remaining_after_pass_2a
+
+    if unscheduled_lectures:
+        print(f"--- {len(unscheduled_lectures)} lectures still unscheduled. Starting Pass 2b: Relaxing 'subject per day' constraint. ---")
+        for session in unscheduled_lectures:
+            course, duration = session['course'], session['duration']
+            teacher_id = course['teacher_id']
+            placed = False
+
+            possible_slots = list(range(len(TEACHABLE_SLOTS)))
+            days_shuffled = random.sample(DAYS, len(DAYS))
+
+            for day in days_shuffled:
+                for slot_idx in possible_slots:
+                    if not theory_rooms:
+                        break
+                    room = random.choice(theory_rooms)
+                    if is_block_free(day, slot_idx, duration, teacher_id, room['classroom_id'], course['class_id'], course['subject_id'], ignore_gap=True, relax_subject_constraint=True):
+                        book_block(day, slot_idx, duration, teacher_id, room['classroom_id'], course['class_id'], course['subject_id'])
+                        start_time = TEACHABLE_SLOTS[slot_idx]['start_time']
+                        end_time = TEACHABLE_SLOTS[slot_idx]['end_time']
+                        cur.execute('INSERT INTO timetable_slots (class_id, day, time_start, time_end, course_id, teacher_id, classroom_id, batch_number) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)',
+                                    (course['class_id'], day, start_time, end_time, course['course_id'], teacher_id, room['classroom_id']))
+                        placed = True
+                        print(f"Force-placed {course['subject_name']} for {course['class_name']} on {day} at {start_time} by relaxing subject-per-day rule.")
+                        break
+                if placed:
+                    break
+            
+            if not placed:
+                print(f"CRITICAL FAILURE: Could not schedule lecture for {course['subject_name']} for class {course['class_name']}. All slots are occupied by an unmovable constraint (e.g., teacher conflict).")
+
+    print("--- Theory Scheduling Complete ---")
+    
+    db.commit()
+
+
+# --- ROUTES ---
+@app.route('/manage', methods=['GET', 'POST'])
+@login_required
+def manage():
+    db = get_db()
+    cur = db.cursor()
+
+    if request.method == 'POST':
+        form_name = request.form.get('form_name')
+        if form_name == 'add_teacher_form':
+            name = request.form['teacher_name']
+            preference = request.form['teacher_pref']
+            try:
+                db.execute('INSERT INTO teachers (name) VALUES (?)', (name,))
+                if preference:
+                    db.execute('INSERT OR IGNORE INTO teacher_preferences (teacher_id, preference) VALUES ((SELECT teacher_id FROM teachers WHERE name = ?), ?)', (name, preference))
+                db.commit()
+                flash(f'Teacher "{name}" added successfully!', 'success')
+            except sqlite3.IntegrityError:
+                flash(f'Error: Teacher "{name}" already exists.', 'error')
+            return redirect(url_for('manage'))
+        
+        elif form_name == 'add_subject_form':
+            name = request.form['subject_name']
+            code = request.form['subject_code']
+            try:
+                db.execute('INSERT INTO subjects (name, code) VALUES (?, ?)', (name, code))
+                db.commit()
+                flash(f'Subject "{name}" added successfully!', 'success')
+            except sqlite3.IntegrityError:
+                flash(f'Error: Subject "{name}" already exists.', 'error')
+            return redirect(url_for('manage'))
+
+        elif form_name == 'add_class_form':
+            name = request.form['class_name']
+            num_batches = int(request.form.get('num_batches', 1))
+            try:
+                db.execute('INSERT INTO classes (name, num_batches) VALUES (?, ?)', (name, num_batches))
+                db.commit()
+                flash(f'Class "{name}" added successfully!', 'success')
+            except sqlite3.IntegrityError:
+                flash(f'Error: Class "{name}" already exists.', 'error')
+            return redirect(url_for('manage'))
+
+        elif form_name == 'add_classroom_form':
+            name = request.form['classroom_name']
+            is_lab = int(request.form['is_lab'])
+            try:
+                db.execute('INSERT INTO classrooms (name, is_lab) VALUES (?, ?)', (name, is_lab))
+                db.commit()
+                flash(f'Classroom "{name}" added successfully!', 'success')
+            except sqlite3.IntegrityError:
+                flash(f'Error: Classroom "{name}" already exists.', 'error')
+            return redirect(url_for('manage'))
+
+        elif form_name == 'add_course_form':
+            class_id = request.form['course_class']
+            subject_id = request.form['course_subject']
+            teacher_id = request.form['course_teacher']
+            weekly_lectures = request.form['weekly_lectures']
+            is_lab = 1 if 'is_lab_checkbox' in request.form else 0
+            classroom_id = request.form.get('lab_classroom') if is_lab else None
+            try:
+                db.execute('INSERT INTO courses (class_id, subject_id, teacher_id, weekly_lectures, is_lab, classroom_id) VALUES (?, ?, ?, ?, ?, ?)',
+                           (class_id, subject_id, teacher_id, weekly_lectures, is_lab, classroom_id))
+                db.commit()
+                flash('Course assignment added successfully!', 'success')
+            except sqlite3.IntegrityError:
+                flash('Error: Course assignment already exists.', 'error')
+            return redirect(url_for('manage'))
+        
+        elif form_name == 'batch_teacher_form':
+            class_id = request.form.get('class_id')
+            subject_id = request.form.get('subject_id')
+            
+            db.execute('DELETE FROM batch_teacher_assignments WHERE class_id = ? AND subject_id = ?', (class_id, subject_id))
+            
+            for key, teacher_id in request.form.items():
+                if key.startswith('teacher_batch_'):
+                    batch_number = key.replace('teacher_batch_', '')
+                    if teacher_id:
+                        db.execute('''
+                            INSERT INTO batch_teacher_assignments (class_id, subject_id, batch_number, teacher_id)
+                            VALUES (?, ?, ?, ?)
+                        ''', (class_id, subject_id, batch_number, teacher_id))
+            db.commit()
+            flash('Batch-teacher assignments saved successfully!', 'success')
+            return redirect(url_for('manage'))
+
+        elif form_name == 'schedule_config_form':
+            start_times = request.form.getlist('start_time')
+            end_times = request.form.getlist('end_time')
+            is_breaks = request.form.getlist('is_break')
+            break_names = request.form.getlist('break_name')
+            config_ids = request.form.getlist('config_id')
+            
+            db.execute('BEGIN TRANSACTION')
+            try:
+                current_ids_rows = db.execute('SELECT config_id FROM schedule_config').fetchall()
+                current_ids = {row[0] for row in current_ids_rows}
+                submitted_ids = {int(i) for i in config_ids if i}
+                ids_to_delete = current_ids - submitted_ids
+                
+                if ids_to_delete:
+                    db.execute(f'DELETE FROM schedule_config WHERE config_id IN ({",".join("?"*len(ids_to_delete))})', list(ids_to_delete))
+                
+                break_name_counter = 0
+                for i in range(len(start_times)):
+                    config_id = config_ids[i]
+                    is_break = int(is_breaks[i])
+                    start_time = start_times[i]
+                    end_time = end_times[i]
+                    
+                    break_name = None
+                    if is_break == 1: 
+                        break_name = break_names[break_name_counter] if break_names[break_name_counter] else None
+                        break_name_counter += 1
+
+                    if config_id:
+                        db.execute('UPDATE schedule_config SET is_break=?, start_time=?, end_time=?, break_name=? WHERE config_id=?',
+                                   (is_break, start_time, end_time, break_name, config_id))
+                    else:
+                        db.execute('INSERT INTO schedule_config (is_break, start_time, end_time, break_name) VALUES (?, ?, ?, ?)',
+                                   (is_break, start_time, end_time, break_name))
+                
+                db.commit()
+                flash('Schedule configuration saved successfully!', 'success')
+            except Exception as e:
+                db.rollback()
+                flash(f'Error saving schedule: {e}', 'error')
+            return redirect(url_for('manage'))
+
+        elif form_name == 'practical_pref_form':
+            preference = request.form.get('practical_preference')
+            db.execute("UPDATE generation_settings SET value = ? WHERE key = 'practical_preference'", (preference,))
+            db.commit()
+            flash('Practical session preference saved!', 'success')
+            return redirect(url_for('manage'))
+
+        elif form_name.startswith('delete_'):
+            entity = form_name.replace('delete_', '').replace('_form', '')
+            id_map = {
+                'teacher': 'teacher_id',
+                'subject': 'subject_id',
+                'class': 'class_id',
+                'classroom': 'classroom_id',
+                'course': 'course_id'
+            }
+            column_id = id_map.get(entity)
+            if column_id:
+                try:
+                    record_id = request.form[f'{entity}_id']
+                    table_name = 'classes' if entity == 'class' else f'{entity}s'
+                    db.execute(f'DELETE FROM {table_name} WHERE {column_id} = ?', (record_id,))
+                    db.commit()
+                    flash(f'{entity.capitalize()} deleted successfully!', 'success')
+                except (sqlite3.IntegrityError, KeyError):
+                    flash(f'Error: Cannot delete {entity} because it is in use by another record.', 'error')
+            return redirect(url_for('manage'))
+
+    # --- FIX START: REPLACED VALIDATION LOGIC ---
+    # This logic now checks, for each practical subject, if the number of
+    # assigned "weekly_lectures" is less than the number of batches for the class.
+    
+    warnings = []
+    classes_list = cur.execute('SELECT * FROM classes').fetchall()
+    
+    # Get all practical courses and join with subject name
+    all_practicals = cur.execute('''
+        SELECT c.*, s.name as subject_name 
+        FROM courses c
+        JOIN subjects s ON c.subject_id = s.subject_id
+        WHERE c.is_lab = 1
+    ''').fetchall()
+
+    for class_obj in classes_list:
+        if class_obj['num_batches'] <= 1:
+            continue
+
+        class_id = class_obj['class_id']
+        class_name = class_obj['name']
+        num_batches = class_obj['num_batches']
+
+        # Find all practical subjects assigned to this class
+        class_practicals = [p for p in all_practicals if p['class_id'] == class_id]
+
+        # For each practical subject, check the count
+        for practical_course in class_practicals:
+            weekly_lectures = practical_course['weekly_lectures']
+            subject_name = practical_course['subject_name']
+
+            # This is the check you requested:
+            if num_batches > weekly_lectures:
+                warnings.append(
+                    f"For class '{class_name}' ({num_batches} batches), the practical subject '{subject_name}' "
+                    f"only has {weekly_lectures} weekly session(s) assigned. "
+                    f"Since the number of batches is higher, some batches may miss this practical."
+                )
+    
+    # --- FIX END ---
+
+    teachers = cur.execute('SELECT teachers.*, teacher_preferences.preference FROM teachers LEFT JOIN teacher_preferences ON teachers.teacher_id = teacher_preferences.teacher_id').fetchall()
+    subjects = cur.execute('SELECT * FROM subjects').fetchall()
+    classrooms = cur.execute('SELECT * FROM classrooms').fetchall()
+    courses = cur.execute('''
+        SELECT c.*, t.name as teacher_name, sub.name as subject_name, cl.name as class_name, cl.num_batches
+        FROM courses c 
+        JOIN teachers t ON c.teacher_id = t.teacher_id 
+        JOIN subjects sub ON c.subject_id = sub.subject_id
+        JOIN classes cl ON c.class_id = cl.class_id
+    ''').fetchall()
+    
+    batch_assignments = defaultdict(lambda: defaultdict(dict))
+    assignments = cur.execute('''
+        SELECT b.*, t.name as teacher_name 
+        FROM batch_teacher_assignments b 
+        JOIN teachers t ON b.teacher_id = t.teacher_id
+    ''').fetchall()
+    for a in assignments:
+        batch_assignments[a['class_id']][a['subject_id']][a['batch_number']] = a['teacher_id']
+
+    schedule_config = get_slot_times()
+    practical_preference = cur.execute("SELECT value FROM generation_settings WHERE key = 'practical_preference'").fetchone()['value']
+    lab_classrooms = cur.execute('SELECT * FROM classrooms WHERE is_lab = 1').fetchall()
+    
+    return render_template('manage.html', 
+                           teachers=teachers, 
+                           subjects=subjects, 
+                           classes=classes_list, # Use the full list for rendering
+                           classrooms=classrooms, 
+                           courses=courses, 
+                           schedule_config=schedule_config,
+                           warnings=warnings,
+                           batch_assignments=batch_assignments,
+                           practical_preference=practical_preference,
+                           lab_classrooms=lab_classrooms)
+
+@app.route('/')
+def index():
+    db = get_db()
+    cur = db.cursor()
+    cur.execute('SELECT name, class_id FROM classes')
+    classes = [dict(row) for row in cur.fetchall()]
+    return render_template('index.html', classes=classes)
+
+@app.route('/admin/login', methods=['GET', 'POST'])
+def admin_login():
+    if 'admin_id' in session:
+        return redirect(url_for('manage'))
+
+    if request.method == 'POST':
+        username = request.form['username']
+        password = request.form['password']
+        
+        db = get_db()
+        admin = db.execute('SELECT * FROM admins WHERE username = ?', (username,)).fetchone()
+
+        if admin and check_password_hash(admin['password_hash'], password):
+            session.clear()
+            session['admin_id'] = admin['id']
+            session['admin_username'] = admin['username']
+            return redirect(url_for('manage'))
+        else:
+            flash('Invalid username or password.', 'danger')
+
+    return render_template('login.html')
+
+@app.route('/admin/logout')
+def admin_logout():
+    session.clear()
+    flash('You have been successfully logged out.', 'success')
+    return redirect(url_for('admin_login'))
+
+@app.route('/api/timetable/generate', methods=['POST'])
+@login_required
+def api_generate():
+    generate_timetable()
+    return jsonify({'status': 'success', 'message': 'Timetable generated successfully!'})
+
+@app.route('/api/timetables/<class_name>')
+def api_get_timetable(class_name):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute('SELECT class_id FROM classes WHERE name = ?', (class_name,))
+    class_id_row = cur.fetchone()
+    if not class_id_row:
+        return jsonify({'error': 'Class not found'}), 404
+    class_id = class_id_row['class_id']
+    
+    SLOTS = get_slot_times()
+    TEACHABLE_SLOTS = [s for s in SLOTS if s['is_break'] == 0]
+    grid = {day: {slot['start_time']: [] for slot in TEACHABLE_SLOTS} for day in DAYS}
+    
+    slots_query = '''
+        SELECT ts.*, t.name as teacher_name, s.name as subject_name, c.name as classroom_name, co.is_lab
+        FROM timetable_slots ts
+        JOIN courses co ON ts.course_id = co.course_id
+        JOIN subjects s ON co.subject_id = s.subject_id
+        JOIN teachers t ON ts.teacher_id = t.teacher_id
+        JOIN classrooms c ON ts.classroom_id = c.classroom_id
+        WHERE ts.class_id = ?
+    '''
+    db_slots = cur.execute(slots_query, (class_id,)).fetchall()
+
+    for day in DAYS:
+        for teachable_slot in TEACHABLE_SLOTS:
+            slot_start = teachable_slot['start_time']
+            slot_end = teachable_slot['end_time']
+            
+            for db_slot in db_slots:
+                if db_slot['day'] == day and not (slot_end <= db_slot['time_start'] or slot_start >= db_slot['time_end']):
+                    is_already_added = any(s['slot_id'] == db_slot['slot_id'] for s in grid[day][slot_start])
+                    if not is_already_added:
+                        grid[day][slot_start].append(dict(db_slot))
+    
+    cur.execute('SELECT teacher_id, name FROM teachers')
+    teachers = [dict(row) for row in cur.fetchall()]
+    cur.execute('SELECT subject_id, name FROM subjects')
+    subjects = [dict(row) for row in cur.fetchall()]
+    cur.execute('SELECT classroom_id, name FROM classrooms')
+    classrooms = [dict(row) for row in cur.fetchall()]
+    
+    return jsonify({
+        'grid': grid, 
+        'days': DAYS, 
+        'slots_full': [dict(s) for s in SLOTS],
+        'options': {'teachers': teachers, 'subjects': subjects, 'classrooms': classrooms}
+    })
+
+
+@app.route('/api/timetable/update', methods=['POST'])
+@login_required
+def api_update():
+    data = request.json
+    slot_id = data.get('slot_id')
+    db = get_db()
+    cur = db.cursor()
+    
+    cur.execute('SELECT course_id FROM courses WHERE subject_id = ? AND class_id = ?', 
+                (data['subject_id'], data['class_id']))
+    course = cur.fetchone()
+
+    if not course:
+        return jsonify({'status': 'error', 'message': 'This subject is not assigned to this class.'}), 400
+
+    course_id = course['course_id']
+    
+    try:
+        if slot_id:
+            cur.execute('''
+                UPDATE timetable_slots 
+                SET day = ?, time_start = ?, time_end = ?, teacher_id = ?, classroom_id = ?, course_id = ?
+                WHERE slot_id = ?
+            ''', (data['day'], data['time_start'], data['time_end'], data['teacher_id'], data['classroom_id'], course_id, slot_id))
+        else:
+            cur.execute('''
+                INSERT INTO timetable_slots (class_id, day, time_start, time_end, teacher_id, classroom_id, course_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            ''', (data['class_id'], data['day'], data['time_start'], data['time_end'], data['teacher_id'], data['classroom_id'], course_id))
+        db.commit()
+        return jsonify({'status': 'success', 'message': 'Timetable updated successfully.'})
+    except Exception as e:
+        db.rollback()
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@app.route('/api/timetable/delete', methods=['POST'])
+@login_required
+def api_delete():
+    data = request.json
+    slot_id = data.get('slot_id')
+
+    if not slot_id:
+        return jsonify({'status': 'error', 'message': 'Invalid slot ID.'}), 400
+
+    db = get_db()
+    try:
+        db.execute('DELETE FROM timetable_slots WHERE slot_id = ?', (slot_id,))
+        db.commit()
+        return jsonify({'status': 'success', 'message': 'Slot cleared successfully.'})
+    except Exception as e:
+        db.rollback()
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+
+def get_timetable_data_for_export(class_name):
+    db = get_db()
+    cur = db.cursor()
+    cur.execute('SELECT class_id FROM classes WHERE name = ?', (class_name,))
+    class_id_row = cur.fetchone()
+    if not class_id_row:
+        return None, None
+    class_id = class_id_row['class_id']
+
+    slots_full = get_slot_times()
+    teachable_slots = [s for s in slots_full if s['is_break'] == 0]
+    grid = {day: {slot['start_time']: [] for slot in teachable_slots} for day in DAYS}
+
+    slots_query = '''
+        SELECT ts.*, t.name as teacher_name, s.name as subject_name, c.name as classroom_name, co.is_lab
+        FROM timetable_slots ts
+        JOIN courses co ON ts.course_id = co.course_id
+        JOIN subjects s ON co.subject_id = s.subject_id
+        JOIN teachers t ON ts.teacher_id = t.teacher_id
+        JOIN classrooms c ON ts.classroom_id = c.classroom_id
+        WHERE ts.class_id = ?
+    '''
+    cur.execute(slots_query, (class_id,))
+    slots = cur.fetchall()
+
+    for slot in slots:
+        start_time = slot['time_start']
+        day = slot['day']
+        if day in grid and start_time in grid[day]:
+            grid[day][start_time].append(dict(slot))
+    
+    return grid, slots_full
+
+@app.route('/api/export/pdf/<class_name>')
+def export_timetable_pdf(class_name):
+    grid, slots_full = get_timetable_data_for_export(class_name)
+    if grid is None:
+        return "Class not found", 404
+    
+    pdf = FPDF(orientation='L', unit='mm', format='A4')
+    pdf.add_page()
+    pdf.set_font('Arial', 'B', 16)
+    pdf.cell(0, 10, f'Timetable for {class_name}', 0, 1, 'C')
+    pdf.ln(5)
+
+    pdf.set_font('Arial', 'B', 10)
+    col_width = (pdf.w - 20) / (len(DAYS) + 1)
+    
+    pdf.cell(col_width, 10, 'Time', 1, 0, 'C')
+    for day in DAYS:
+        pdf.cell(col_width, 10, day, 1, 0, 'C')
+    pdf.ln()
+
+    pdf.set_font('Arial', '', 8)
+    for slot in slots_full:
+        time_formatted = f"{slot['start_time']} - {slot['end_time']}"
+        if slot['is_break'] == 1:
+            pdf.cell(col_width, 10, time_formatted, 1, 0, 'C')
+            pdf.cell(col_width * len(DAYS), 10, slot['break_name'], 1, 1, 'C')
+        else:
+            y_before = pdf.get_y()
+            pdf.multi_cell(col_width, 15, time_formatted, 1, 'C')
+            pdf.set_y(y_before)
+
+            for day in DAYS:
+                pdf.set_x(pdf.get_x() + col_width)
+                cell_data_array = grid.get(day, {}).get(slot['start_time'], [])
+                text = "\n".join([f"{d['subject_name']}\n({d['teacher_name']})\n@{d['classroom_name']}" for d in cell_data_array])
+                pdf.multi_cell(col_width, 15, text, 1, 'C')
+                pdf.set_y(y_before)
+            pdf.set_y(y_before + 15)
+
+    pdf_bytes = pdf.output(dest='S').encode('latin-1')
+    buffer = io.BytesIO(pdf_bytes)
+    buffer.seek(0)
+    return send_file(buffer, as_attachment=True, download_name=f'{class_name}_timetable.pdf', mimetype='application/pdf')
+
+@app.route('/api/export/excel/<class_name>')
+def export_timetable_excel(class_name):
+    grid, slots_full = get_timetable_data_for_export(class_name)
+    if grid is None:
+        return "Class not found", 404
+
+    df_data = {'Time': [f"{s['start_time']} - {s['end_time']}" for s in slots_full]}
+    for day in DAYS:
+        day_column = []
+        for slot in slots_full:
+            if slot['is_break'] == 1:
+                day_column.append(slot['break_name'])
+            else:
+                cell_data_array = grid.get(day, {}).get(slot['start_time'], [])
+                day_column.append("\n".join([f"{d['subject_name']} ({d['teacher_name']}) @{d['classroom_name']}" for d in cell_data_array]))
+        df_data[day] = day_column
+    
+    df = pd.DataFrame(df_data)
+    
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
+        df.to_excel(writer, index=False, sheet_name='Timetable')
+        worksheet = writer.sheets['Timetable']
+        for idx, col in enumerate(df):
+            series = df[col]
+            max_len = max((series.astype(str).map(len).max(), len(str(series.name)))) + 2
+            worksheet.set_column(idx, idx, max_len)
+ 
+    output.seek(0)
+    
+    return send_file(output, as_attachment=True, download_name=f'{class_name}_timetable.xlsx', mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+if __name__ == '__main__':
+    with app.app_context():
+        init_db()
+    app.run(debug=True)
